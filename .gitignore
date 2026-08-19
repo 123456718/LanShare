@@ -1,0 +1,49 @@
+# Build results
+[Bb]in/
+[Oo]bj/
+[Oo]ut/
+[Ll]og/
+[Ll]ogs/
+
+# Visual Studio / Rider / VS Code
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# NuGet
+*.nupkg
+*.snupkg
+**/packages/*
+!**/packages/build/
+project.lock.json
+project.fragment.lock.json
+artifacts/
+
+# .NET Core
+project.assets.json
+*.pdb
+
+# ReSharper / dotCover
+_ReSharper*/
+*.[Rr]e[Ss]harper
+*.DotSettings.user
+
+# WebView2 runtime data
+LanShare/EBWebView/
+**/EBWebView/
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# LanShare runtime data (should not be checked in)
+%LocalAppData%/LanShare/
+
+# Test artifacts
+test-output/
+*.log

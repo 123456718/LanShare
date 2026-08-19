@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LanShare</title>
+  <script src="https://unpkg.com/vue@3.4.27/dist/vue.global.prod.js"></script>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app">
+    <nav class="tabs">
+      <button :class="{active: tab==='pair'}" @click="tab='pair'">⚙️ 配对</button>
+      <button :class="{active: tab==='text'}" @click="tab='text'">📋 文本</button>
+      <button :class="{active: tab==='file'}" @click="tab='file'">📁 文件</button>
+      <span class="spacer"></span>
+      <span class="conn" :class="wsOk ? 'ok' : 'bad'">{{ wsOk ? '● 已连接' : '○ 断开' }}</span>
+    </nav>
+
+    <!-- 配对页 -->
+    <section v-if="tab==='pair'" class="page">
+      <h2>扫码或输入地址连接</h2>
+      <div class="url-row">
+        <input readonly :value="info.lanUrl" />
+        <button @click="copy(info.lanUrl)">复制</button>
+      </div>
+      <img class="qr" :src="'/api/qrcode?t=' + info.time" alt="qr" />
+      <p class="hint">同一局域网下,手机浏览器打开上方地址即可访问同一界面。</p>
+    </section>
+
+    <!-- 文本页 -->
+    <section v-if="tab==='text'" class="page">
+      <div class="composer">
+        <textarea v-model="draft" placeholder="输入要发送的文本... (Ctrl+Enter 发送)" @keydown.ctrl.enter="sendText"></textarea>
+        <div class="composer-actions">
+          <button @click="draft=''" :disabled="!draft">清空</button>
+          <button class="primary" @click="sendText" :disabled="!draft.trim()">发送 ➤</button>
+        </div>
+      </div>
+      <h3>历史记录</h3>
+      <div v-if="texts.length===0" class="empty">还没有消息</div>
+      <div v-for="t in texts" :key="t.id" class="card">
+        <div class="card-head">
+          <span class="time">{{ fmtTime(t.createdAt) }}</span>
+          <span class="from">· 来自 {{ t.fromDevice }}</span>
+        </div>
+        <div class="card-body">{{ t.content }}</div>
+        <div class="card-actions">
+          <button @click="copy(t.content)">复制</button>
+          <button class="danger" @click="delText(t.id)">🗑 删除</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 文件页 -->
+    <section v-if="tab==='file'" class="page">
+      <div class="dropzone"
+           :class="{drag: dragOver}"
+           @dragover.prevent="dragOver=true"
+           @dragleave.prevent="dragOver=false"
+           @drop.prevent="onDrop">
+        <div>拖放文件到此处,或 <label class="link"><input type="file" multiple hidden @change="onPick" />选择文件</label></div>
+        <div class="hint">⬆ 支持多文件、分块上传、断点续传</div>
+      </div>
+
+      <h3>历史记录</h3>
+      <div v-if="files.length===0" class="empty">还没有文件</div>
+      <div v-for="f in files" :key="f.id" class="card">
+        <div class="card-head">
+          <span class="icon">{{ fileIcon(f.mimeType) }}</span>
+          <span class="fname">{{ f.name }}</span>
+          <span class="fsize">{{ fmtSize(f.size) }}</span>
+        </div>
+        <div class="card-sub">
+          <span class="time">{{ fmtTime(f.createdAt) }}</span>
+          <span class="from">· 来自 {{ f.fromDevice }}</span>
+          <span class="status" :class="'st-'+f.status">
+            {{ statusText(f.status) }}
+          </span>
+        </div>
+        <div v-if="f.status==='uploading'" class="progress">
+          <div class="bar" :style="{width: (f.size ? (f.uploaded/f.size*100) : 0)+'%'}"></div>
+          <span class="pct">{{ f.size ? Math.floor(f.uploaded/f.size*100) : 0 }}%</span>
+        </div>
+        <div class="card-actions">
+          <button v-if="f.status==='done' && canPreview(f)" @click="preview(f)">👁 预览</button>
+          <button v-if="f.status==='done'" @click="download(f)">⬇ 下载</button>
+          <button class="danger" @click="delFile(f.id)">🗑 删除</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 预览模态 -->
+    <div v-if="previewFile" class="modal" @click.self="previewFile=null">
+      <div class="modal-box">
+        <div class="modal-head">
+          <span>{{ previewFile.name }}</span>
+          <button @click="previewFile=null">✕</button>
+        </div>
+        <div class="modal-body">
+          <img v-if="previewKind==='image'" :src="'/api/files/'+previewFile.id+'/preview'" />
+          <video v-else-if="previewKind==='video'" controls :src="'/api/files/'+previewFile.id+'/preview'"></video>
+          <audio v-else-if="previewKind==='audio'" controls :src="'/api/files/'+previewFile.id+'/preview'"></audio>
+          <iframe v-else-if="previewKind==='pdf'" :src="'/api/files/'+previewFile.id+'/preview'"></iframe>
+          <pre v-else-if="previewKind==='text'" class="text-preview">{{ previewText }}</pre>
+          <div v-else class="empty">此类型不支持预览,请下载查看</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast -->
+    <div v-if="toast" class="toast">{{ toast }}</div>
+  </div>
+
+  <script>
+    const { createApp, ref, onMounted, onUnmounted, computed } = Vue;
+    const CHUNK = 1 * 1024 * 1024; // 1MB
+
+    createApp({
+      setup() {
+        const tab   = ref('pair');
+        const info  = ref({ deviceName:'', lanUrl:'', time: Date.now() });
+        const texts = ref([]);
+        const files = ref([]);
+        const draft = ref('');
+        const wsOk  = ref(false);
+        const dragOver = ref(false);
+        const previewFile = ref(null);
+        const previewText = ref('');
+        let ws = null;
+
+        const fromDevice = navigator.userAgent.includes('Mobile') ? 'Mobile' : 'Web';
+
+        const fmtTime = (ms) => {
+          const d = new Date(ms);
+          const p = n => String(n).padStart(2,'0');
+          return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+        };
+        const fmtSize = (n) => {
+          if (n < 1024) return n + ' B';
+          if (n < 1024*1024) return (n/1024).toFixed(1) + ' KB';
+          if (n < 1024*1024*1024) return (n/1024/1024).toFixed(1) + ' MB';
+          return (n/1024/1024/1024).toFixed(2) + ' GB';
+        };
+        const fileIcon = (mime) => {
+          if (!mime) return '📄';
+          if (mime.startsWith('image/')) return '🖼';
+          if (mime.startsWith('video/')) return '🎬';
+          if (mime.startsWith('audio/')) return '🎵';
+          if (mime === 'application/pdf') return '📕';
+          if (mime === 'application/zip') return '📦';
+          if (mime.startsWith('text/')) return '📝';
+          return '📄';
+        };
+        const statusText = (s) => s==='done' ? '✓ 已完成' : s==='uploading' ? '⏳ 传输中' : '✕ 失败';
+        const canPreview = (f) => {
+          const m = f.mimeType || '';
+          return m.startsWith('image/') || m.startsWith('video/') || m.startsWith('audio/')
+              || m === 'application/pdf' || m.startsWith('text/') || m === 'application/json';
+        };
+        const previewKind = computed(() => {
+          const f = previewFile.value;
+          if (!f) return '';
+          const m = f.mimeType || '';
+          if (m.startsWith('image/')) return 'image';
+          if (m.startsWith('video/')) return 'video';
+          if (m.startsWith('audio/')) return 'audio';
+          if (m === 'application/pdf') return 'pdf';
+          if (m.startsWith('text/') || m === 'application/json') return 'text';
+          return 'unknown';
+        });
+
+        // ---------- 加载 ----------
+        const loadInfo  = async () => { info.value  = await fetch('/api/info').then(r=>r.json()); };
+        const loadTexts = async () => { texts.value = await fetch('/api/texts').then(r=>r.json()); };
+        const loadFiles = async () => { files.value = await fetch('/api/files').then(r=>r.json()); };
+
+        // ---------- 文本 ----------
+        const sendText = async () => {
+          const content = draft.value.trim();
+          if (!content) return;
+          await fetch('/api/texts', {
+            method: 'POST',
+            headers: { 'Content-Type':'application/json' },
+            body: JSON.stringify({ content, fromDevice })
+          });
+          draft.value = '';
+        };
+        const delText = async (id) => { await fetch('/api/texts/' + id, { method:'DELETE' }); };
+        const toast = ref('');
+        let toastTimer = null;
+        const showToast = (msg) => {
+          toast.value = msg;
+          if (toastTimer) clearTimeout(toastTimer);
+          toastTimer = setTimeout(() => { toast.value = ''; }, 1500);
+        };
+        const copy = async (s) => {
+          if (!s) return;
+          let ok = false;
+          try {
+            if (navigator.clipboard && window.isSecureContext) {
+              await navigator.clipboard.writeText(s);
+              ok = true;
+            }
+          } catch (_) {}
+          if (!ok) {
+            // 降级:临时 textarea + execCommand('copy')(非 secure context / iOS Safari)
+            try {
+              const ta = document.createElement('textarea');
+              ta.value = s;
+              ta.setAttribute('readonly', '');
+              ta.style.position = 'fixed';
+              ta.style.top = '0';
+              ta.style.left = '0';
+              ta.style.opacity = '0';
+              document.body.appendChild(ta);
+              ta.focus();
+              ta.select();
+              ta.setSelectionRange(0, s.length);
+              ok = document.execCommand('copy');
+              document.body.removeChild(ta);
+            } catch (_) { ok = false; }
+          }
+          showToast(ok ? '✓ 已复制' : '✕ 复制失败,请长按选择');
+        };
+
+        // ---------- 文件上传(分块) ----------
+        const onPick = (e) => {
+          [...e.target.files].forEach(uploadOne);
+          e.target.value = '';
+        };
+        const onDrop = (e) => {
+          dragOver.value = false;
+          [...(e.dataTransfer?.files || [])].forEach(uploadOne);
+        };
+        const uploadOne = async (file) => {
+          try {
+            const init = await fetch('/api/files/init', {
+              method: 'POST',
+              headers: { 'Content-Type':'application/json' },
+              body: JSON.stringify({
+                name: file.name, size: file.size, mime: file.type || '', fromDevice
+              })
+            }).then(r => r.json());
+
+            let offset = 0;
+            while (offset < file.size) {
+              const end = Math.min(offset + CHUNK, file.size);
+              const slice = file.slice(offset, end);
+              const resp = await fetch(`/api/files/${init.id}/chunk?offset=${offset}`, {
+                method: 'PUT',
+                body: slice
+              });
+              if (!resp.ok) throw new Error('chunk failed');
+              const j = await resp.json();
+              offset = j.uploaded;
+            }
+
+            await fetch(`/api/files/${init.id}/complete`, { method:'POST' });
+          } catch (err) {
+            console.error(err);
+            alert('上传失败: ' + file.name);
+          }
+        };
+
+        // ---------- 文件其他操作 ----------
+        const download = (f) => {
+          const a = document.createElement('a');
+          a.href = '/api/files/' + f.id;
+          a.download = f.name;
+          document.body.appendChild(a); a.click(); a.remove();
+        };
+        const delFile = async (id) => { await fetch('/api/files/' + id, { method:'DELETE' }); };
+        const preview = async (f) => {
+          previewText.value = '';
+          previewFile.value = f;
+          const m = f.mimeType || '';
+          if (m.startsWith('text/') || m === 'application/json') {
+            try {
+              const resp = await fetch('/api/files/' + f.id + '/preview',
+                { headers: { 'Range': 'bytes=0-102399' } });
+              previewText.value = await resp.text();
+            } catch { previewText.value = '(无法读取)'; }
+          }
+        };
+
+        // ---------- WebSocket ----------
+        const connectWs = () => {
+          const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+          ws = new WebSocket(`${proto}//${location.host}/ws`);
+          ws.onopen  = () => wsOk.value = true;
+          ws.onclose = () => { wsOk.value = false; setTimeout(connectWs, 1500); };
+          ws.onerror = () => ws.close();
+          ws.onmessage = (ev) => {
+            const msg = JSON.parse(ev.data);
+            const d = msg.data;
+            switch (msg.type) {
+              case 'text.created':
+                texts.value = [d, ...texts.value.filter(t=>t.id!==d.id)]; break;
+              case 'text.deleted':
+                texts.value = texts.value.filter(t=>t.id!==d.id); break;
+              case 'file.created':
+                files.value = [d, ...files.value.filter(f=>f.id!==d.id)]; break;
+              case 'file.progress': {
+                const f = files.value.find(x=>x.id===d.id);
+                if (f) { f.uploaded = d.loaded; f.size = d.total; }
+                break;
+              }
+              case 'file.completed': {
+                const idx = files.value.findIndex(x=>x.id===d.id);
+                if (idx>=0) files.value[idx] = d;
+                else files.value = [d, ...files.value];
+                break;
+              }
+              case 'file.deleted':
+                files.value = files.value.filter(f=>f.id!==d.id); break;
+            }
+          };
+        };
+
+        onMounted(async () => {
+          await loadInfo();
+          await loadTexts();
+          await loadFiles();
+          connectWs();
+        });
+        onUnmounted(() => ws && ws.close());
+
+        return {
+          tab, info, texts, files, draft, wsOk, dragOver,
+          previewFile, previewText, previewKind, toast,
+          fmtTime, fmtSize, fileIcon, statusText, canPreview,
+          sendText, delText, copy,
+          onPick, onDrop, download, delFile, preview
+        };
+      }
+    }).mount('#app');
+  </script>
+</body>
+</html>
